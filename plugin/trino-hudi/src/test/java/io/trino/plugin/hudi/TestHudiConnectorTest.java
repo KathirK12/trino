@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.hudi;
 
+import io.trino.Session;
 import io.trino.plugin.hudi.testing.TpchHudiTablesInitializer;
 import io.trino.testing.BaseConnectorTest;
 import io.trino.testing.QueryRunner;
@@ -87,5 +88,18 @@ public class TestHudiConnectorTest
     {
         assertThat(computeActual("SHOW SCHEMAS").getOnlyColumnAsSet()).doesNotContain("sys");
         assertQueryFails("SHOW TABLES IN hudi.sys", ".*Schema 'sys' does not exist");
+    }
+
+    @Test
+    public void testColumnsToHideSessionProperty()
+    {
+        Session hideOrderPriority = Session.builder(getSession())
+                .setCatalogSessionProperty("hudi", "columns_to_hide", "[\"orderpriority\",\"comment\"]")
+                .build();
+        var visibleColumns = computeActual(hideOrderPriority, "SELECT column_name FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA AND table_name = 'orders'").getOnlyColumnAsSet();
+        assertThat(visibleColumns)
+                .contains("_hoodie_commit_time", "orderkey", "custkey")
+                .doesNotContain("orderpriority", "comment");
+        assertThat(computeActual(hideOrderPriority, "SELECT * FROM orders LIMIT 1").getTypes()).hasSize(visibleColumns.size());
     }
 }
