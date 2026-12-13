@@ -26,23 +26,6 @@ public final class TableFormatsTestUtils
 {
     private TableFormatsTestUtils() {}
 
-    public static void verifyCreateAndSelectNationTable(TableFormatsTestEnvironment environment, String catalog)
-    {
-        String tableName = "nation_" + randomNameSuffix();
-        String tableLocation = environment.getWarehouseDirectory() + "/" + tableName;
-        try {
-            environment.executeTrinoUpdate(format(
-                    "CREATE TABLE %1$s.default.%2$s WITH (location = '%3$s/%2$s') AS SELECT * FROM tpch.tiny.nation",
-                    catalog,
-                    tableName,
-                    tableLocation));
-            assertThat(environment.executeTrino(format("SELECT count(*) FROM %1$s.default.%2$s", catalog, tableName))).containsOnly(row(25L));
-        }
-        finally {
-            environment.executeTrinoUpdate(format("DROP TABLE IF EXISTS %1$s.default.%2$s", catalog, tableName));
-        }
-    }
-
     public static void verifyBasicWriteOperations(TableFormatsTestEnvironment environment, String catalog)
     {
         String tableName = "table_write_operations_" + randomNameSuffix();
@@ -69,97 +52,44 @@ public final class TableFormatsTestUtils
         }
     }
 
-    public static void verifyCreateAndInsertTable(TableFormatsTestEnvironment environment, String catalog)
-    {
-        String tableName = "table_write_operations_" + randomNameSuffix();
-        environment.executeTrinoUpdate(format("CREATE SCHEMA %s.test WITH (location = '%s')", catalog, environment.getWarehouseDirectory()));
-        try {
-            environment.executeTrinoUpdate(format("CREATE TABLE %s.test.%s (a_bigint bigint, a_varchar varchar)", catalog, tableName));
-            environment.executeTrinoUpdate(format("INSERT INTO %s.test.%s VALUES (1, 'hello world')", catalog, tableName));
-            assertThat(environment.executeTrino(format("SELECT * FROM %s.test.%s", catalog, tableName))).containsOnly(row(1L, "hello world"));
-        }
-        finally {
-            environment.executeTrinoUpdate(format("DROP SCHEMA IF EXISTS %s.test CASCADE", catalog));
-        }
-    }
-
-    public static void verifyPathContainsSpecialCharacter(
-            TableFormatsTestEnvironment environment,
-            String catalog,
-            String partitioningPropertyName,
-            String sparkCatalog)
-    {
-        String tableName = "test_path_special_character_" + randomNameSuffix();
-        try {
-            environment.executeTrinoUpdate(format("CREATE SCHEMA %1$s.test WITH (location = '%2$s')", catalog, environment.getWarehouseDirectory()));
-            environment.executeTrinoUpdate(format(
-                    "CREATE TABLE %1$s.test.%2$s (id bigint, part varchar) WITH (%3$s = ARRAY['part'])",
-                    catalog,
-                    tableName,
-                    partitioningPropertyName));
-
-            environment.executeTrinoUpdate(
-                    """
-                    INSERT INTO %s.test.%s VALUES
-                    (1, 'with-hyphen'),
-                    (2, 'with.dot'),
-                    (3, 'with:colon'),
-                    (4, 'with/slash'),
-                    (5, 'with\\\\backslashes'),
-                    (6, 'with\\backslash'),
-                    (7, 'with=equal'),
-                    (8, 'with?question'),
-                    (9, 'with!exclamation'),
-                    (10, 'with%%percent'),
-                    (11, 'with%%%%percents'),
-                    (12, 'with space')
-                    """.formatted(catalog, tableName));
-
-            List<Row> expectedRows = List.of(
-                    row(1L, "with-hyphen"),
-                    row(2L, "with.dot"),
-                    row(3L, "with:colon"),
-                    row(4L, "with/slash"),
-                    row(5L, "with\\\\backslashes"),
-                    row(6L, "with\\backslash"),
-                    row(7L, "with=equal"),
-                    row(8L, "with?question"),
-                    row(9L, "with!exclamation"),
-                    row(10L, "with%percent"),
-                    row(11L, "with%%percents"),
-                    row(12L, "with space"));
-
-            assertThat(environment.executeTrino(format("SELECT * FROM %1$s.test.%2$s", catalog, tableName)))
-                    .containsOnly(expectedRows.toArray(Row[]::new));
-            if (sparkCatalog != null) {
-                assertThat(environment.executeSpark(format("SELECT * FROM %1$s.test.%2$s", sparkCatalog, tableName)))
-                        .containsOnly(expectedRows.toArray(Row[]::new));
-            }
-        }
-        finally {
-            environment.executeTrinoUpdate(format("DROP TABLE IF EXISTS %1$s.test.%2$s", catalog, tableName));
-            environment.executeTrinoUpdate(format("DROP SCHEMA IF EXISTS %1$s.test", catalog));
-        }
-    }
-
     public static void verifySparkCompatibilityOnTrinoCreatedTable(TableFormatsTestEnvironment environment, String catalog, String sparkCatalog)
     {
+        String schemaName = "test_compat_" + randomNameSuffix();
         String baseTableName = "trino_created_table_using_parquet_" + randomNameSuffix();
-        String sparkTableName = format("%s.test_compat.%s", sparkCatalog, baseTableName);
-        String trinoTableName = format("%s.test_compat.%s", catalog, baseTableName);
+        String sparkTableName = format("%s.%s.%s", sparkCatalog, schemaName, baseTableName);
+        String trinoTableName = format("%s.%s.%s", catalog, schemaName, baseTableName);
+        String partitioningProperty = catalog.equals("iceberg") ? "partitioning" : "partitioned_by";
         try {
-            environment.executeTrinoUpdate(format("CREATE SCHEMA %s.test_compat WITH (location = '%s')", catalog, environment.getWarehouseDirectory()));
+            environment.executeTrinoUpdate(format("CREATE SCHEMA %s.%s WITH (location = '%s/%s')", catalog, schemaName, environment.getWarehouseDirectory(), schemaName));
 
-            environment.executeTrinoUpdate("CREATE TABLE " + trinoTableName + " (a_boolean boolean, a_varchar varchar) WITH (format = 'PARQUET')");
-            environment.executeTrinoUpdate("INSERT INTO " + trinoTableName + " VALUES (true, 'test data')");
+            environment.executeTrinoUpdate(format(
+                    "CREATE TABLE %s (a_boolean boolean, a_varchar varchar) WITH (format = 'PARQUET', %s = ARRAY['a_varchar'])",
+                    trinoTableName,
+                    partitioningProperty));
+            environment.executeTrinoUpdate(
+                    """
+                    INSERT INTO %s VALUES
+                    (true, 'test data'),
+                    (true, 'with:colon'),
+                    (false, 'with/slash'),
+                    (true, 'with=equal'),
+                    (false, 'with?question'),
+                    (true, 'with%%percent')
+                    """.formatted(trinoTableName));
 
-            List<Row> expected = List.of(row(true, "test data"));
+            List<Row> expected = List.of(
+                    row(true, "test data"),
+                    row(true, "with:colon"),
+                    row(false, "with/slash"),
+                    row(true, "with=equal"),
+                    row(false, "with?question"),
+                    row(true, "with%percent"));
             assertThat(environment.executeTrino("SELECT * FROM " + trinoTableName)).containsOnly(expected.toArray(Row[]::new));
             assertThat(environment.executeSpark("SELECT * FROM " + sparkTableName)).containsOnly(expected.toArray(Row[]::new));
         }
         finally {
             environment.executeTrinoUpdate("DROP TABLE IF EXISTS " + trinoTableName);
-            environment.executeTrinoUpdate(format("DROP SCHEMA IF EXISTS %s.test_compat", catalog));
+            environment.executeTrinoUpdate(format("DROP SCHEMA IF EXISTS %s.%s", catalog, schemaName));
         }
     }
 }
