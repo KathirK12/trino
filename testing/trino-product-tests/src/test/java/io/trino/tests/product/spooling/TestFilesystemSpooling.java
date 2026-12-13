@@ -11,10 +11,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.trino.tests.product.postgresql;
+package io.trino.tests.product.spooling;
 
 import io.trino.testing.containers.environment.ProductTest;
 import io.trino.testing.containers.environment.RequiresEnvironment;
+import io.trino.testing.containers.environment.TpchTableResults;
 import io.trino.tests.product.TestGroup;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.JsonNode;
@@ -27,27 +28,22 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse;
 
+import static io.trino.testing.containers.environment.QueryResultAssert.assertThat;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * PostgreSQL SQL tests running against the PostgreSQL + spooling environment.
- * <p>
- * This class inherits all test methods from {@link BasePostgresqlSqlTests}
- * and runs them against {@link PostgresqlSpoolingEnvironment}, which includes
- * Floci for result spooling.
+ * Smoke test verifying filesystem result spooling with Floci S3 storage.
  */
 @ProductTest
-@RequiresEnvironment(PostgresqlSpoolingEnvironment.class)
-@TestGroup.Postgresql
-@TestGroup.PostgresqlSpooling
+@RequiresEnvironment(SpoolingEnvironment.class)
+@TestGroup.Spooling
 @TestGroup.ProfileSpecificTests
-class TestPostgresqlSpoolingSqlTests
-        extends BasePostgresqlSqlTests
+class TestFilesystemSpooling
 {
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     @Test
-    void testResultsAreSpooled(PostgresqlSpoolingEnvironment env)
+    void testResultsAreSpooled(SpoolingEnvironment env)
             throws Exception
     {
         URI coordinatorUri = URI.create(env.getTrinoJdbcUrl().replace("jdbc:trino:", "http:"));
@@ -55,7 +51,7 @@ class TestPostgresqlSpoolingSqlTests
             JsonNode results = send(client, HttpRequest.newBuilder(coordinatorUri.resolve("/v1/statement"))
                     .header("X-Trino-User", "hive")
                     .header("X-Trino-Query-Data-Encoding", "json")
-                    .POST(BodyPublishers.ofString("SELECT * FROM postgresql.public.workers_psql")));
+                    .POST(BodyPublishers.ofString("SELECT * FROM tpch.tiny.nation")));
             while (!results.has("data")) {
                 results = send(client, HttpRequest.newBuilder(URI.create(results.required("nextUri").asString())));
             }
@@ -66,6 +62,10 @@ class TestPostgresqlSpoolingSqlTests
                     .allSatisfy(segment -> assertThat(segment.path("type").asString()).isEqualTo("spooled"));
         }
         assertThat(env.listSpooledSegments()).isNotEmpty();
+
+        // Also verify JDBC reads and decodes spooled segments end-to-end
+        assertThat(env.executeTrino("SELECT * FROM tpch.tiny.nation"))
+                .containsOnly(TpchTableResults.NATION_ROWS);
     }
 
     private static JsonNode send(HttpClient client, HttpRequest.Builder request)
