@@ -4,6 +4,42 @@ This guide covers how to add or change product tests in the JUnit/Testcontainers
 
 For CI-failure reproduction commands, see [`RUN_PRODUCT_TESTS.md`](RUN_PRODUCT_TESTS.md).
 
+## When to write a product test
+
+Product tests are expensive to run and maintain. Prefer unit tests or in-JVM `DistributedQueryRunner`
+tests (including tests that spin up single external services via Testcontainers) in the relevant module
+(`core/*`, `plugin/*`, `client/*`, `testing/trino-tests`). If a test does not need the packaged Trino
+distribution or cross-engine/hosted interoperability and can run with `DistributedQueryRunner`, it does
+not belong in `testing/trino-product-tests`.
+
+Add or keep a product test only when it verifies behavior that requires the packaged Trino distribution
+or multi-service external interoperability:
+
+- **Packaged server and plugin integration**: plugin classloader isolation, missing or conflicting
+  dependencies in the shipped tarball/image, per-plugin native library loading (e.g., compression
+  codecs), and cross-plugin registration conflicts.
+- **Packaged client artifacts**: end-to-end smoke checks of the executable CLI JAR or shaded JDBC
+  driver (e.g., over TLS or authentication).
+- **Hosted or full-stack external interoperability**: wire-level or format compatibility against hosted
+  services (Databricks, GCS, Azure) or full packaged-server stacks (Kerberos/KDC, multi-node TLS,
+  LDAPS, OIDC proxies, or HiveServer2/Spark reading and writing files produced by the packaged
+  plugins).
+
+Guidelines when writing a product test:
+
+- **Use the real external engine for compatibility tests.** When the point of a test is reading or
+  handling data or metadata produced by another engine (e.g., Hive, Spark, Databricks), that engine must
+  produce it rather than simulating it in Trino or in-memory fixtures.
+- **Keep coverage to minimal smoke tests.** Do not exhaustively test SQL features, type matrices,
+  edge cases, or error permutations in product tests — test those in unit tests and verify only the
+  integration boundary here.
+- **Cover plugin-isolated dependencies per plugin.** Because each plugin has its own classloader and
+  bundled dependencies, smoke-testing a codec or library in one plugin (e.g., Hive) does not cover
+  another (e.g., Iceberg or Delta Lake).
+- **Avoid adding new suites or environments.** Reuse an existing environment (or add a catalog to
+  one) whenever possible, and keep `product-test-suites.yaml` scoped to the plugins each suite
+  actually uses.
+
 ## Core concepts
 
 - A product test is a JUnit test that verifies Trino against a packaged server and external services.
@@ -59,7 +95,7 @@ Example pattern from current product tests:
 @RequiresEnvironment(MySqlEnvironment.class)
 @TestGroup.Mysql
 @TestGroup.ProfileSpecificTests
-class TestCreateTableAsSelect
+class TestMySqlSmoke
 {
     @Test
     void testCreateTableAsSelect(MySqlEnvironment environment)
