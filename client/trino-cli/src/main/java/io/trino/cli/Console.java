@@ -342,7 +342,7 @@ public class Console
         }
     }
 
-    private static boolean executeCommand(
+    static boolean executeCommand(
             QueryRunner queryRunner,
             AtomicBoolean exiting,
             String query,
@@ -351,11 +351,25 @@ public class Console
             boolean showProgress,
             boolean decimalDataSize)
     {
+        return executeCommand(queryRunner, exiting, query, outputFormat, ignoreErrors, showProgress, decimalDataSize, System.out, System.err);
+    }
+
+    static boolean executeCommand(
+            QueryRunner queryRunner,
+            AtomicBoolean exiting,
+            String query,
+            OutputFormat outputFormat,
+            boolean ignoreErrors,
+            boolean showProgress,
+            boolean decimalDataSize,
+            PrintStream out,
+            PrintStream errorChannel)
+    {
         boolean success = true;
         StatementSplitter splitter = new StatementSplitter(query);
         for (Statement split : splitter.getCompleteStatements()) {
             if (!isEmptyStatement(split.statement())) {
-                if (!process(queryRunner, split.statement(), outputFormat, () -> {}, Optional.of(""), showProgress, decimalDataSize, getTerminal(), System.out, System.err)) {
+                if (!process(queryRunner, split.statement(), outputFormat, () -> {}, Optional.of(""), showProgress, decimalDataSize, getTerminal(), out, errorChannel)) {
                     if (!ignoreErrors) {
                         return false;
                     }
@@ -367,7 +381,7 @@ public class Console
             }
         }
         if (!isEmptyStatement(splitter.getPartialStatement())) {
-            printCliError(queryRunner, "Non-terminated statement: " + splitter.getPartialStatement());
+            printCliError(queryRunner, errorChannel, "Non-terminated statement: " + splitter.getPartialStatement());
             return false;
         }
         return success;
@@ -394,10 +408,10 @@ public class Console
                     sql);
         }
         catch (QueryPreprocessorException e) {
-            printCliError(queryRunner, e.getMessage());
+            printCliError(queryRunner, errorChannel, e.getMessage());
             // agent mode reports errors as one line of JSON only
             if (queryRunner.isDebug() && !queryRunner.isAgentMode()) {
-                e.printStackTrace(System.err);
+                e.printStackTrace(errorChannel);
             }
             return false;
         }
@@ -483,22 +497,22 @@ public class Console
         }
         catch (RuntimeException e) {
             if (queryRunner.isAgentMode()) {
-                System.err.println(AgentErrors.exception(e));
+                errorChannel.println(AgentErrors.exception(e));
             }
             else {
-                System.err.println(formatCliErrorMessage(e, queryRunner.theme(), queryRunner.isDebug()));
+                errorChannel.println(formatCliErrorMessage(e, queryRunner.theme(), queryRunner.isDebug()));
             }
             return false;
         }
     }
 
-    private static void printCliError(QueryRunner queryRunner, String message)
+    private static void printCliError(QueryRunner queryRunner, PrintStream errorChannel, String message)
     {
         if (queryRunner.isAgentMode()) {
-            System.err.println(AgentErrors.message(message));
+            errorChannel.println(AgentErrors.message(message));
         }
         else {
-            System.err.println(message);
+            errorChannel.println(message);
         }
     }
 
