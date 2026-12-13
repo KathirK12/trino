@@ -23,14 +23,24 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 
 import static com.google.common.net.HttpHeaders.AUTHORIZATION;
+import static io.trino.client.OkHttpUtil.basicAuth;
 import static io.trino.client.OkHttpUtil.excludeCredentials;
 import static io.trino.client.OkHttpUtil.tokenAuth;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestOkHttpUtil
 {
     @StartStop
     private final MockWebServer server = new MockWebServer();
+
+    @Test
+    void testBasicAuthRejectsColonInUsername()
+    {
+        assertThatThrownBy(() -> basicAuth("UserWith:Colon", "secret"))
+                .isInstanceOf(ClientException.class)
+                .hasMessage("Illegal character ':' found in username");
+    }
 
     @Test
     void testTokenAuthSkipsRequestsWithoutCredentials()
