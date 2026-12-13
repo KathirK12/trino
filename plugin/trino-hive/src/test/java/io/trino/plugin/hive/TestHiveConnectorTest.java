@@ -16,6 +16,7 @@ package io.trino.plugin.hive;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.io.Resources;
+import io.trino.Session;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
@@ -27,22 +28,26 @@ import io.trino.metastore.PrincipalPrivileges;
 import io.trino.metastore.Storage;
 import io.trino.metastore.StorageFormat;
 import io.trino.metastore.Table;
+import io.trino.plugin.hive.metastore.file.FileHiveMetastoreConfig;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
 
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 import static io.trino.plugin.hive.TestingHiveUtils.getConnectorService;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestHiveConnectorTest
         extends BaseHiveConnectorTest
@@ -146,6 +151,70 @@ public class TestHiveConnectorTest
             }
         }
         finally {
+            fileSystem.deleteDirectory(tempDir);
+        }
+    }
+
+    @Test
+    public void testIgnoreAbsentPartitions()
+            throws Exception
+    {
+        TrinoFileSystem fileSystem = getConnectorService(getQueryRunner(), TrinoFileSystemFactory.class)
+                .create(ConnectorIdentity.ofUser("test"));
+        String schema = getSession().getSchema().orElseThrow();
+        Session ignoreAbsentSession = Session.builder(getSession())
+                .setCatalogSessionProperty("hive", "ignore_absent_partitions", "true")
+                .build();
+        Session failOnAbsentSession = Session.builder(getSession())
+                .setCatalogSessionProperty("hive", "ignore_absent_partitions", "false")
+                .build();
+
+        Location tempDir = Location.of("local:///temp_absent_" + UUID.randomUUID());
+        Location partitionedDir = tempDir.appendPath("partitioned");
+        Location existingPartition = tempDir.appendPath("p_regionkey=1");
+        Location absentPartition = tempDir.appendPath("p_regionkey=9999");
+        Location unpartitionedDir = tempDir.appendPath("unpartitioned");
+        fileSystem.createDirectory(partitionedDir);
+        fileSystem.createDirectory(existingPartition);
+        try (OutputStream out = fileSystem.newOutputFile(existingPartition.appendPath("data.txt")).create()) {
+            out.write("10\n20\n30\n".getBytes(UTF_8));
+        }
+        fileSystem.createDirectory(absentPartition);
+        fileSystem.createDirectory(unpartitionedDir);
+
+        String partitionedTable = "test_ignore_absent_partitions_" + randomNameSuffix();
+        String unpartitionedTable = "test_unpartitioned_absent_" + randomNameSuffix();
+        try {
+            assertUpdate(
+                    """
+                    CREATE TABLE %s (n_nationkey bigint, p_regionkey bigint)
+                    WITH (format = 'TEXTFILE', external_location = '%s', partitioned_by = ARRAY['p_regionkey'])
+                    """.formatted(partitionedTable, partitionedDir));
+            assertUpdate("CALL system.register_partition('%s', '%s', ARRAY['p_regionkey'], ARRAY['1'], '%s')".formatted(
+                    schema,
+                    partitionedTable,
+                    existingPartition));
+            assertUpdate("CALL system.register_partition('%s', '%s', ARRAY['p_regionkey'], ARRAY['9999'], '%s')".formatted(
+                    schema,
+                    partitionedTable,
+                    absentPartition));
+
+            fileSystem.deleteDirectory(absentPartition);
+
+            assertQueryFails(failOnAbsentSession, "SELECT count(*) FROM " + partitionedTable, "Partition location does not exist: .*");
+            assertQuery(ignoreAbsentSession, "SELECT count(*) FROM " + partitionedTable, "VALUES 3");
+
+            assertUpdate("CREATE TABLE %s (col integer) WITH (external_location = '%s')".formatted(
+                    unpartitionedTable,
+                    unpartitionedDir));
+            fileSystem.deleteDirectory(unpartitionedDir);
+
+            assertQueryFails(failOnAbsentSession, "SELECT count(*) FROM " + unpartitionedTable, "Partition location does not exist: .*");
+            assertQueryFails(ignoreAbsentSession, "SELECT count(*) FROM " + unpartitionedTable, "Partition location does not exist: .*");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + partitionedTable);
+            assertUpdate("DROP TABLE IF EXISTS " + unpartitionedTable);
             fileSystem.deleteDirectory(tempDir);
         }
     }
@@ -390,6 +459,234 @@ public class TestHiveConnectorTest
         }
         finally {
             metastore.dropTable(schema, tableName, false);
+        }
+    }
+
+    @Test
+    public void testSyncPartitionMetadata()
+            throws Exception
+    {
+        HiveMetastore metastore = getConnectorService(getDistributedQueryRunner(), HiveMetastoreFactory.class)
+                .createMetastore(Optional.empty());
+        TrinoFileSystem fileSystem = getConnectorService(getQueryRunner(), TrinoFileSystemFactory.class)
+                .create(ConnectorIdentity.ofUser("test"));
+        String schema = getSession().getSchema().orElseThrow();
+        Location tempDir = Location.of("local:///temp_sync_partition_" + UUID.randomUUID());
+        Location tableDir = tempDir.appendPath("table");
+        Location urlEncodedDir = tempDir.appendPath("url_encoded");
+        Location externalPartitionDir = tempDir.appendPath("unconventional_partition");
+        fileSystem.createDirectory(tableDir);
+        fileSystem.createDirectory(urlEncodedDir);
+        fileSystem.createDirectory(externalPartitionDir);
+
+        String sourceTable = "test_sync_partition_src_" + randomNameSuffix();
+        String tableName = "test_sync_partition_" + randomNameSuffix();
+        String urlEncodedMirror = "test_sync_partition_url_mirror_" + randomNameSuffix();
+        String unpartitionedTable = "test_sync_unpartitioned_" + randomNameSuffix();
+        try {
+            // Produce one valid ORC data file via Trino, then populate external partition directories outside the metastore directory
+            assertUpdate(format("CREATE TABLE %s (payload bigint) WITH (format = 'ORC')", sourceTable));
+            assertUpdate(format("INSERT INTO %s VALUES (1)", sourceTable), 1);
+            Location sourceDir = Location.of(metastore.getTable(schema, sourceTable).orElseThrow().getStorage().getLocation());
+            byte[] orcBytes = readFirstDataFile(fileSystem, sourceDir);
+
+            writeDataFile(fileSystem, tableDir.appendPath("col_x=a/col_y=1/data.orc"), orcBytes);
+            writeDataFile(fileSystem, tableDir.appendPath("col_x=b/col_y=2/data.orc"), orcBytes);
+
+            assertUpdate(format(
+                    "CREATE TABLE %s (payload bigint, col_x varchar, col_y varchar) WITH (external_location = '%s', format = 'ORC', partitioned_by = ARRAY['col_x', 'col_y'])",
+                    tableName,
+                    tableDir));
+            assertUpdate(format("CALL system.sync_partition_metadata('%s', '%s', 'ADD')", schema, tableName));
+            assertQuery(format("SELECT col_x, col_y FROM \"%s$partitions\"", tableName), "VALUES ('a', '1'), ('b', '2')");
+
+            // Delete registered partition col_x=b/col_y=2 and create new/mixed-case/invalid directories on disk
+            fileSystem.deleteDirectory(tableDir.appendPath("col_x=b/col_y=2"));
+            writeDataFile(fileSystem, tableDir.appendPath("col_x=f/col_y=9/data.orc"), orcBytes);
+            writeDataFile(fileSystem, tableDir.appendPath("COL_X=g/col_y=10/data.orc"), orcBytes);
+            fileSystem.createDirectory(tableDir.appendPath("col_x=d"));
+            fileSystem.createDirectory(tableDir.appendPath("col_y=3/col_x=h"));
+            fileSystem.createDirectory(tableDir.appendPath("col_y=3"));
+            fileSystem.createDirectory(tableDir.appendPath("xyz"));
+
+            // ADD adds valid lowercase partition, keeps missing registered partition, ignores mixed-case and invalid dirs
+            assertUpdate(format("CALL system.sync_partition_metadata('%s', '%s', 'ADD')", schema, tableName));
+            assertQuery(format("SELECT col_x, col_y FROM \"%s$partitions\"", tableName), "VALUES ('a', '1'), ('b', '2'), ('f', '9')");
+            assertQueryFails(
+                    "SELECT payload, col_x, col_y FROM " + tableName,
+                    "Partition location does not exist: .*col_x=b/col_y=2");
+
+            // DROP removes missing registered partition while keeping valid partitions
+            assertUpdate(format("CALL system.sync_partition_metadata('%s', '%s', 'DROP')", schema, tableName));
+            assertQuery(format("SELECT col_x, col_y FROM \"%s$partitions\"", tableName), "VALUES ('a', '1'), ('f', '9')");
+            assertQuery("SELECT payload, col_x, col_y FROM " + tableName, "VALUES (1, 'a', '1'), (1, 'f', '9')");
+
+            // FULL with case_sensitive=false adds mixed-case partition and drops newly missing partition
+            fileSystem.deleteDirectory(tableDir.appendPath("col_x=f/col_y=9"));
+            writeDataFile(fileSystem, tableDir.appendPath("COL_X=UPPER/COL_Y=12/data.orc"), orcBytes);
+            assertUpdate(format("CALL system.sync_partition_metadata('%s', '%s', 'FULL', false)", schema, tableName));
+            assertQuery(format("SELECT col_x, col_y FROM \"%s$partitions\"", tableName), "VALUES ('a', '1'), ('g', '10'), ('UPPER', '12')");
+            assertQuery("SELECT payload, col_x, col_y FROM " + tableName, "VALUES (1, 'a', '1'), (1, 'g', '10'), (1, 'UPPER', '12')");
+
+            // Non-canonical registered partition outside table root is ignored (never dropped) by sync_partition_metadata
+            writeDataFile(fileSystem, externalPartitionDir.appendPath("data.orc"), orcBytes);
+            assertUpdate(format("CALL system.register_partition('%s', '%s', ARRAY['col_x', 'col_y'], ARRAY['ext', '99'], '%s')", schema, tableName, externalPartitionDir));
+            assertUpdate(format("CALL system.sync_partition_metadata('%s', '%s', 'FULL', false)", schema, tableName));
+            assertQuery(format("SELECT col_x, col_y FROM \"%s$partitions\"", tableName), "VALUES ('a', '1'), ('g', '10'), ('UPPER', '12'), ('ext', '99')");
+            assertUpdate(format("CALL system.unregister_partition('%s', '%s', ARRAY['col_x', 'col_y'], ARRAY['ext', '99'])", schema, tableName));
+            assertQuery(format("SELECT col_x, col_y FROM \"%s$partitions\"", tableName), "VALUES ('a', '1'), ('g', '10'), ('UPPER', '12')");
+
+            // Conflicting mixed-case directory colliding with an existing registered partition fails without modifying partitions
+            writeDataFile(fileSystem, tableDir.appendPath("COL_X=a/cOl_y=1/data.orc"), orcBytes);
+            assertQueryFails(
+                    format("CALL system.sync_partition_metadata('%s', '%s', 'ADD', false)", schema, tableName),
+                    "Could not write partition schema");
+            assertQuery(format("SELECT col_x, col_y FROM \"%s$partitions\"", tableName), "VALUES ('a', '1'), ('g', '10'), ('UPPER', '12')");
+
+            // URL-encoded partition values (colons encoded as %3A) across ADD and DROP
+            writeDataFile(fileSystem, urlEncodedDir.appendPath("col_date=2022-01-17/col_time=20%3A00%3A12/data.orc"), orcBytes);
+            writeDataFile(fileSystem, urlEncodedDir.appendPath("col_date=2022-01-18/col_time=10%3A40%3A16/data.orc"), orcBytes);
+            assertUpdate(format(
+                    "CREATE TABLE %s (payload bigint, col_date varchar, col_time varchar) WITH (external_location = '%s', format = 'ORC', partitioned_by = ARRAY['col_date', 'col_time'])",
+                    urlEncodedMirror,
+                    urlEncodedDir));
+            assertUpdate(format("CALL system.sync_partition_metadata('%s', '%s', 'ADD')", schema, urlEncodedMirror));
+            assertQuery(format("SELECT col_date, col_time FROM \"%s$partitions\"", urlEncodedMirror), "VALUES ('2022-01-17', '20:00:12'), ('2022-01-18', '10:40:16')");
+            fileSystem.deleteDirectory(urlEncodedDir.appendPath("col_date=2022-01-17/col_time=20%3A00%3A12"));
+            assertUpdate(format("CALL system.sync_partition_metadata('%s', '%s', 'DROP')", schema, urlEncodedMirror));
+            assertQuery(format("SELECT col_date, col_time FROM \"%s$partitions\"", urlEncodedMirror), "VALUES ('2022-01-18', '10:40:16')");
+
+            // Argument and table validation
+            assertUpdate("CREATE TABLE " + unpartitionedTable + " (val int)");
+            assertQueryFails(
+                    format("CALL system.sync_partition_metadata('%s', '%s', 'INVALID')", schema, tableName),
+                    "Invalid partition metadata sync mode: INVALID");
+            assertQueryFails("CALL system.sync_partition_metadata(NULL, 'page_views', 'ADD')", "schema_name cannot be null");
+            assertQueryFails("CALL system.sync_partition_metadata('web', NULL, 'ADD')", "table_name cannot be null");
+            assertQueryFails("CALL system.sync_partition_metadata('web', 'page_views', NULL)", "mode cannot be null");
+            assertQueryFails(
+                    format("CALL system.sync_partition_metadata('%s', '%s', 'ADD')", schema, unpartitionedTable),
+                    "Table is not partitioned: .*");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + unpartitionedTable);
+            assertUpdate("DROP TABLE IF EXISTS " + urlEncodedMirror);
+            assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            assertUpdate("DROP TABLE IF EXISTS " + sourceTable);
+            fileSystem.deleteDirectory(tempDir);
+        }
+    }
+
+    @Test
+    public void testDropSchemaFilesAndTransactions()
+            throws Exception
+    {
+        TrinoFileSystem fileSystem = getConnectorService(getQueryRunner(), TrinoFileSystemFactory.class)
+                .create(ConnectorIdentity.ofUser("test"));
+        Location catalogDir = Location.of(getConnectorService(getQueryRunner(), FileHiveMetastoreConfig.class).getCatalogDirectory());
+        Location tempDir = Location.of("local:///temp_drop_schema_" + UUID.randomUUID());
+        Location externalTableDir = tempDir.appendPath("external_table");
+        fileSystem.createDirectory(externalTableDir);
+        String emptySchema = "test_drop_empty_" + randomNameSuffix();
+        String externalFileSchema = "test_drop_ext_file_" + randomNameSuffix();
+        String externalDirSchema = "test_drop_ext_dir_" + randomNameSuffix();
+        String txEmptySchema = "test_drop_tx_empty_" + randomNameSuffix();
+        String txExternalSchema = "test_drop_tx_ext_" + randomNameSuffix();
+        try {
+            // Empty schema location causes shouldDeleteDatabaseData=true (FileHiveMetastore removes schema metadata dir)
+            Location emptyDir = tempDir.appendPath(emptySchema);
+            fileSystem.createDirectory(emptyDir);
+            assertUpdate(format("CREATE SCHEMA %s WITH (location = '%s')", emptySchema, emptyDir));
+            assertThat(fileSystem.directoryExists(catalogDir.appendPath(emptySchema)).orElse(false)).isTrue();
+            assertUpdate(format("CREATE TABLE %s.t (col1 int) WITH (external_location = '%s')", emptySchema, externalTableDir));
+            assertQueryFails("DROP SCHEMA " + emptySchema, format(".*Cannot drop non-empty schema '%s'", emptySchema));
+            assertUpdate(format("DROP TABLE %s.t", emptySchema));
+            assertUpdate("DROP SCHEMA " + emptySchema);
+            assertThat(fileSystem.directoryExists(catalogDir.appendPath(emptySchema)).orElse(false)).isFalse();
+
+            // External file in subdirectory causes shouldDeleteDatabaseData=false (preserves dir and external file)
+            Location extFileDir = tempDir.appendPath(externalFileSchema);
+            Location extFile = extFileDir.appendPath("subdir/external-file");
+            fileSystem.createDirectory(extFile.parentDirectory());
+            writeDataFile(fileSystem, extFile, new byte[0]);
+            assertUpdate(format("CREATE SCHEMA %s WITH (location = '%s')", externalFileSchema, extFileDir));
+            assertUpdate("DROP SCHEMA " + externalFileSchema);
+            assertThat(fileSystem.directoryExists(catalogDir.appendPath(externalFileSchema)).orElse(false)).isTrue();
+            assertThat(fileSystem.newInputFile(extFile).exists()).isTrue();
+
+            // Empty external subdirectory causes shouldDeleteDatabaseData=false (preserves dir and subdirectory)
+            Location extSubdirRoot = tempDir.appendPath(externalDirSchema);
+            Location extSubdir = extSubdirRoot.appendPath("external-subdir");
+            fileSystem.createDirectory(extSubdir);
+            assertUpdate(format("CREATE SCHEMA %s WITH (location = '%s')", externalDirSchema, extSubdirRoot));
+            assertUpdate("DROP SCHEMA " + externalDirSchema);
+            assertThat(fileSystem.directoryExists(catalogDir.appendPath(externalDirSchema)).orElse(false)).isTrue();
+            assertThat(fileSystem.directoryExists(extSubdir).orElse(false)).isTrue();
+
+            // Explicit transaction ROLLBACK preserves empty schema & metadata dir; COMMIT deletes it
+            Location txEmptyDir = tempDir.appendPath(txEmptySchema);
+            fileSystem.createDirectory(txEmptyDir);
+            assertUpdate(format("CREATE SCHEMA %s WITH (location = '%s')", txEmptySchema, txEmptyDir));
+            assertThatThrownBy(() -> newTransaction().execute(getSession(), (Consumer<Session>) txSession -> {
+                assertUpdate(txSession, "DROP SCHEMA " + txEmptySchema);
+                throw new RuntimeException("force rollback");
+            })).hasMessage("force rollback");
+            assertThat(fileSystem.directoryExists(catalogDir.appendPath(txEmptySchema)).orElse(false)).isTrue();
+            assertUpdate(format("CREATE TABLE %s.check_table (i int) WITH (external_location = '%s')", txEmptySchema, externalTableDir));
+            assertUpdate(format("DROP TABLE %s.check_table", txEmptySchema));
+            newTransaction().execute(getSession(), txSession -> {
+                assertUpdate(txSession, "DROP SCHEMA " + txEmptySchema);
+            });
+            assertThat(fileSystem.directoryExists(catalogDir.appendPath(txEmptySchema)).orElse(false)).isFalse();
+
+            // Explicit transaction ROLLBACK and COMMIT preserve external files and pass deleteData=false on commit
+            Location txExtDir = tempDir.appendPath(txExternalSchema);
+            Location txExtFile = txExtDir.appendPath("external-file");
+            fileSystem.createDirectory(txExtDir);
+            writeDataFile(fileSystem, txExtFile, new byte[0]);
+            assertUpdate(format("CREATE SCHEMA %s WITH (location = '%s')", txExternalSchema, txExtDir));
+            assertThatThrownBy(() -> newTransaction().execute(getSession(), (Consumer<Session>) txSession -> {
+                assertUpdate(txSession, "DROP SCHEMA " + txExternalSchema);
+                throw new RuntimeException("force rollback");
+            })).hasMessage("force rollback");
+            assertThat(fileSystem.newInputFile(txExtFile).exists()).isTrue();
+            assertUpdate(format("CREATE TABLE %s.check_table (i int) WITH (external_location = '%s')", txExternalSchema, externalTableDir));
+            assertUpdate(format("DROP TABLE %s.check_table", txExternalSchema));
+            newTransaction().execute(getSession(), txSession -> {
+                assertUpdate(txSession, "DROP SCHEMA " + txExternalSchema);
+            });
+            assertThat(fileSystem.directoryExists(catalogDir.appendPath(txExternalSchema)).orElse(false)).isTrue();
+            assertThat(fileSystem.newInputFile(txExtFile).exists()).isTrue();
+        }
+        finally {
+            for (String schemaName : List.of(emptySchema, externalFileSchema, externalDirSchema, txEmptySchema, txExternalSchema)) {
+                assertUpdate("DROP SCHEMA IF EXISTS " + schemaName + " CASCADE");
+            }
+            fileSystem.deleteDirectory(tempDir);
+        }
+    }
+
+    private static byte[] readFirstDataFile(TrinoFileSystem fileSystem, Location directory)
+            throws Exception
+    {
+        var files = fileSystem.listFiles(directory);
+        while (files.hasNext()) {
+            Location candidate = files.next().location();
+            if (candidate.parentDirectory().equals(directory) && !candidate.fileName().startsWith(".") && !candidate.fileName().startsWith("_")) {
+                try (InputStream in = fileSystem.newInputFile(candidate).newStream()) {
+                    return in.readAllBytes();
+                }
+            }
+        }
+        throw new AssertionError("No data file found in " + directory);
+    }
+
+    private static void writeDataFile(TrinoFileSystem fileSystem, Location file, byte[] content)
+            throws Exception
+    {
+        fileSystem.createDirectory(file.parentDirectory());
+        try (OutputStream out = fileSystem.newOutputFile(file).create()) {
+            out.write(content);
         }
     }
 }
