@@ -34,6 +34,7 @@ import static io.trino.plugin.hive.util.HiveUtil.columnMetadataGetter;
 import static io.trino.plugin.hive.util.HiveUtil.escapeSchemaName;
 import static io.trino.plugin.hive.util.HiveUtil.escapeTableName;
 import static io.trino.plugin.hive.util.HiveUtil.hiveColumnHandles;
+import static io.trino.plugin.hive.util.HiveUtil.parseHiveDate;
 import static io.trino.plugin.hive.util.HiveUtil.parseHiveTimestamp;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
@@ -44,6 +45,18 @@ import static org.assertj.core.groups.Tuple.tuple;
 
 public class TestHiveUtil
 {
+    @Test
+    public void testParseHiveDate()
+    {
+        assertThat(parseHiveDate("2020-01-02")).isEqualTo(18263L);
+        assertThat(parseHiveDate("2020-01-02 00:00:00")).isEqualTo(18263L);
+        assertThatThrownBy(() -> parseHiveDate("2020-01-02 01:02:03"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("The value should be a whole round date: '2020-01-02 01:02:03'");
+        assertThatThrownBy(() -> parseHiveDate("2020-01-02-invalid"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test
     public void testParseHiveTimestamp()
     {
