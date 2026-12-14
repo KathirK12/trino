@@ -946,10 +946,6 @@ jobs:
           cache: restore
           cleanup-node: true
           bun-cache: true
-      - name: Maven Install
-        run: |
-          export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} -P product-test-distribution -pl '!:trino-docs'
       - name: Determine changed Maven modules
         if: >-
           (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
@@ -962,7 +958,18 @@ jobs:
           $MAVEN validate ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -pl '!:trino-docs' \
             -Dgib.buildDownstream=false -Dgib.buildUpstream=false \
             '-Dgib.excludePathsMatching=(?!testing/trino-product-tests/).*/src/test/.*' \
-            -Dgib.logImpactedGavTo=gib-changed.log
+            -Dgib.logImpactedGavTo=gib-changed.log \
+            -P disable-check-spi-dependencies
+      - name: Warm up Databricks clusters
+        env:
+          DATABRICKS_154_JDBC_URL: ${{ vars.DATABRICKS_154_JDBC_URL }}
+          DATABRICKS_18_JDBC_URL: ${{ vars.DATABRICKS_18_JDBC_URL }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: .github/bin/warmup-databricks.py --changed gib-changed.log || true
+      - name: Maven Install
+        run: |
+          export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -P product-test-distribution -pl '!:trino-docs'
       - name: Build Trino Docker image for product tests
         run: |
           cd core/docker
@@ -986,7 +993,9 @@ jobs:
             testing/trino-product-tests/target/downloaded-jars
           retention-days: 1
       - name: Test product-test matrix script
-        run: .github/bin/build-pt-matrix.py --test
+        run: |
+          .github/bin/build-pt-matrix.py --test
+          .github/bin/warmup-databricks.py --test
       - name: Build product-test matrix from changed modules
         if: >-
           (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
